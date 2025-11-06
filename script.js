@@ -608,7 +608,7 @@ const AuthModule = {
         }
     },
     
-    // Sign out
+    // Sign out with proper cleanup
     async signOut() {
         try {
             const { error } = await supabase.auth.signOut();
@@ -617,8 +617,11 @@ const AuthModule = {
                 throw error;
             }
             
-            currentUser = null;
+            // Clear all app data from local storage
             localStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
+            // Don't clear other data as it should persist across sessions
+            
+            currentUser = null;
             showLogin();
             showNotification('Logged out successfully', 'info');
         } catch (error) {
@@ -632,80 +635,113 @@ const AuthModule = {
         return currentUser && currentUser.role === 'admin';
     },
     
-    // Listen to auth state changes
+    // ✅ FIXED: Enhanced onAuthStateChanged with proper session handling
     onAuthStateChanged(callback) {
-        supabase.auth.onAuthStateChange(async (event, session) => {
+        // First check for existing session
+        supabase.auth.getSession().then(({ data: { session } }) => {
             if (session) {
-                // User is signed in
-                // Create a basic user object from auth data as a fallback
-                const fallbackUser = {
-                    id: session.user.id,
-                    name: session.user.user_metadata?.name || session.user.email?.split('@')[0] || 'User',
-                    email: session.user.email,
-                    role: session.user.user_metadata?.role || 'cashier',
-                    created_at: session.user.created_at,
-                    last_login: new Date().toISOString()
-                };
-                
-                try {
-                    const { data: userData, error } = await supabase
-                        .from('users')
-                        .select('*')
-                        .eq('id', session.user.id)
-                        .single();
-                    
-                    if (!error && userData) {
-                        currentUser = userData;
-                        localStorage.setItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(currentUser));
-                        callback(currentUser);
-                    } else {
-                        // If user doesn't exist in users table or there's an error, use fallback
-                        console.warn('Using fallback user data due to error:', error?.message || 'User not found');
-                        currentUser = fallbackUser;
-                        localStorage.setItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(currentUser));
-                        callback(currentUser);
-                        
-                        // Try to create the user in the database, but don't fail if it doesn't work
-                        try {
-                            const { data: newUser, error: insertError } = await supabase
-                                .from('users')
-                                .insert(fallbackUser)
-                                .select()
-                                .single();
-                            
-                            if (!insertError && newUser) {
-                                currentUser = newUser;
-                                localStorage.setItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(currentUser));
-                                callback(currentUser);
-                            }
-                        } catch (insertError) {
-                            console.warn('Could not create user in database:', insertError);
-                            // Continue with fallback user data
-                        }
-                    }
-                } catch (fetchError) {
-                    // Handle the infinite recursion error specifically
-                    if (fetchError.message && fetchError.message.includes('infinite recursion')) {
-                        console.warn('Infinite recursion detected in users table policy, using fallback user data');
-                        showNotification('Database policy issue detected. Using limited functionality.', 'warning');
-                    } else {
-                        console.warn('Error fetching user data:', fetchError);
-                    }
-                    
-                    // Use fallback user data
-                    currentUser = fallbackUser;
-                    localStorage.setItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(currentUser));
-                    callback(currentUser);
-                }
+                // User is already signed in
+                this.handleExistingSession(session, callback);
             } else {
-                // User is signed out
-                currentUser = null;
-                localStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
+                // No existing session, set up listener for future auth changes
+                supabase.auth.onAuthStateChange(async (event, session) => {
+                    if (session) {
+                        this.handleExistingSession(session, callback);
+                    } else {
+                        // User is signed out
+                        currentUser = null;
+                        localStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
+                        callback(null);
+                    }
+                });
+                
+                // No session initially
                 callback(null);
             }
         });
+    },
+    
+    // ✅ NEW: Helper method to handle existing session
+    async handleExistingSession(session, callback) {
+        // Create a basic user object from auth data as a fallback
+        const fallbackUser = {
+            id: session.user.id,
+            name: session.user.user_metadata?.name || session.user.email?.split('@')[0] || 'User',
+            email: session.user.email,
+            role: session.user.user_metadata?.role || 'cashier',
+            created_at: session.user.created_at,
+            last_login: new Date().toISOString()
+        };
+        
+        try {
+            const { data: userData, error } = await supabase
+                .from('users')
+                .select('*')
+                .eq('id', session.user.id)
+                .single();
+            
+            if (!error && userData) {
+                currentUser = userData;
+                localStorage.setItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(currentUser));
+                callback(currentUser);
+            } else {
+                // If user doesn't exist in users table or there's an error, use fallback
+                console.warn('Using fallback user data due to error:', error?.message || 'User not found');
+                currentUser = fallbackUser;
+                localStorage.setItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(currentUser));
+                callback(currentUser);
+                
+                // Try to create the user in the database, but don't fail if it doesn't work
+                try {
+                    const { data: newUser, error: insertError } = await supabase
+                        .from('users')
+                        .insert(fallbackUser)
+                        .select()
+                        .single();
+                    
+                    if (!insertError && newUser) {
+                        currentUser = newUser;
+                        localStorage.setItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(currentUser));
+                        callback(currentUser);
+                    }
+                } catch (insertError) {
+                    console.warn('Could not create user in database:', insertError);
+                    // Continue with fallback user data
+                }
+            }
+        } catch (fetchError) {
+            // Handle the infinite recursion error specifically
+            if (fetchError.message && fetchError.message.includes('infinite recursion')) {
+                console.warn('Infinite recursion detected in users table policy, using fallback user data');
+                showNotification('Database policy issue detected. Using limited functionality.', 'warning');
+            } else {
+                console.warn('Error fetching user data:', fetchError);
+            }
+            
+            // Use fallback user data
+            currentUser = fallbackUser;
+            localStorage.setItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(currentUser));
+            callback(currentUser);
+        }
     }
 };
+
+// ✅ NEW: Add session refresh mechanism
+async function refreshSession() {
+    try {
+        const { data, error } = await supabase.auth.refreshSession();
+        
+        if (error) {
+            console.error('Error refreshing session:', error);
+            return false;
+        }
+        
+        return true;
+    } catch (error) {
+        console.error('Error refreshing session:', error);
+        return false;
+    }
+}
 
 // ✅ FIXED: Data Module with improved error handling
 const DataModule = {
@@ -2550,7 +2586,7 @@ function attemptDatabaseRecovery() {
 // ✅ NEW: Add recovery button event listener
 document.getElementById('recovery-btn')?.addEventListener('click', attemptDatabaseRecovery);
 
-// ✅ FIXED: Updated init function with all fixes
+// ✅ FIXED: Updated init function with proper session handling
 async function init() {
     // Load data from localStorage
     loadFromLocalStorage();
@@ -2562,7 +2598,84 @@ async function init() {
     // Clean up any already synced operations
     cleanupSyncQueue();
     
-    // Check auth state
+    // Check for existing Supabase session first
+    try {
+        const { data: { session }, error } = await supabase.auth.getSession();
+        
+        if (session && !error) {
+            // User has an active session, fetch their data
+            try {
+                const { data: userData, error: userError } = await supabase
+                    .from('users')
+                    .select('*')
+                    .eq('id', session.user.id)
+                    .single();
+                
+                if (!userError && userData) {
+                    currentUser = userData;
+                    localStorage.setItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(currentUser));
+                    
+                    // Initialize the change password form with username field
+                    initChangePasswordForm();
+                    
+                    showApp();
+                    return; // Exit early since we've successfully authenticated
+                } else {
+                    // If user doesn't exist in users table or there's an error, use fallback
+                    console.warn('Using fallback user data due to error:', userError?.message || 'User not found');
+                    
+                    const fallbackUser = {
+                        id: session.user.id,
+                        name: session.user.user_metadata?.name || session.user.email?.split('@')[0] || 'User',
+                        email: session.user.email,
+                        role: session.user.user_metadata?.role || 'cashier',
+                        created_at: session.user.created_at,
+                        last_login: new Date().toISOString()
+                    };
+                    
+                    currentUser = fallbackUser;
+                    localStorage.setItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(currentUser));
+                    
+                    // Initialize the change password form with username field
+                    initChangePasswordForm();
+                    
+                    showApp();
+                    return; // Exit early since we've successfully authenticated
+                }
+            } catch (fetchError) {
+                // Handle the infinite recursion error specifically
+                if (fetchError.message && fetchError.message.includes('infinite recursion')) {
+                    console.warn('Infinite recursion detected in users table policy, using fallback user data');
+                    showNotification('Database policy issue detected. Using limited functionality.', 'warning');
+                } else {
+                    console.warn('Error fetching user data:', fetchError);
+                }
+                
+                // Use fallback user data
+                const fallbackUser = {
+                    id: session.user.id,
+                    name: session.user.user_metadata?.name || session.user.email?.split('@')[0] || 'User',
+                    email: session.user.email,
+                    role: session.user.user_metadata?.role || 'cashier',
+                    created_at: session.user.created_at,
+                    last_login: new Date().toISOString()
+                };
+                
+                currentUser = fallbackUser;
+                localStorage.setItem(STORAGE_KEYS.CURRENT_USER, JSON.stringify(currentUser));
+                
+                // Initialize the change password form with username field
+                initChangePasswordForm();
+                
+                showApp();
+                return; // Exit early since we've successfully authenticated
+            }
+        }
+    } catch (sessionError) {
+        console.error('Error checking session:', sessionError);
+    }
+    
+    // If we get here, there's no active session, so set up auth state listener
     AuthModule.onAuthStateChanged(async (user) => {
         if (user) {
             // Fetch user data from Supabase if needed
@@ -2599,6 +2712,17 @@ async function init() {
     if (isOnline) {
         checkSupabaseConnection();
     }
+    
+    // Set up session refresh interval (every 30 minutes)
+    setInterval(async () => {
+        if (currentUser) {
+            const refreshed = await refreshSession();
+            if (!refreshed) {
+                showNotification('Session expired. Please login again.', 'warning');
+                AuthModule.signOut();
+            }
+        }
+    }, 30 * 60 * 1000); // 30 minutes
 }
 
 // Start the app
